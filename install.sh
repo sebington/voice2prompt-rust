@@ -7,7 +7,7 @@
 #   4. Installs `v2p` to /usr/local/bin
 #
 # After this, log out and back in (or run: newgrp input) for the group
-# membership to take effect. Then just run `v2p` — no sudo needed.
+# membership to take effect. Then just run `v2p run` — no sudo needed.
 
 set -e
 cd "$(dirname "$0")"
@@ -45,3 +45,4 @@ echo "Installed /usr/local/bin/v2p"
 echo ""
 echo "Done. Log out and back in (or run: newgrp input) to activate."
 echo "Then verify with: v2p doctor"
+echo "and start with:   v2p run"

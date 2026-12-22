@@ -4,6 +4,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::io::{Read, Write};
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -246,14 +247,35 @@ fn transcribe(
 
 // ── Clipboard ──────────────────────────────────────────────────────────────
 
+/// Feeds `text` to a clipboard tool; true only if it reports success.
+fn copy_with(cmd: &str, args: &[&str], text: &str) -> bool {
+    let mut child = match Command::new(cmd).args(args).stdin(Stdio::piped()).spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("Clipboard: cannot run {cmd}: {e}");
+            }
+            return false;
+        }
+    };
+    // `take` drops stdin after writing, so the tool sees EOF.
+    let written = child.stdin.take().unwrap().write_all(text.as_bytes());
+    match (child.wait(), written) {
+        (Ok(status), Ok(())) if status.success() => true,
+        (Ok(status), Ok(())) => {
+            eprintln!("Clipboard: {cmd} failed ({status})");
+            false
+        }
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("Clipboard: {cmd} failed: {e}");
+            false
+        }
+    }
+}
+
 fn copy_clip(text: &str) -> bool {
     // wl-copy first (Wayland)
-    if let Ok(mut child) = std::process::Command::new("wl-copy")
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-    {
-        let _ = child.stdin.take().unwrap().write_all(text.as_bytes());
-        let _ = child.wait();
+    if copy_with("wl-copy", &[], text) {
         return true;
     }
     // arboard (X11 / native)
@@ -266,16 +288,10 @@ fn copy_clip(text: &str) -> bool {
         return true;
     }
     // xclip fallback
-    if let Ok(mut child) = std::process::Command::new("xclip")
-        .args(["-selection", "clipboard"])
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-    {
-        let _ = child.stdin.take().unwrap().write_all(text.as_bytes());
-        let _ = child.wait();
+    if copy_with("xclip", &["-selection", "clipboard"], text) {
         return true;
     }
-    eprintln!("Clipboard: all backends failed - install wl-clipboard");
+    eprintln!("Clipboard: all backends failed, not pasting - install wl-clipboard");
     false
 }
 
@@ -430,6 +446,13 @@ mod tests {
         let d = std::env::temp_dir().join(format!("v2p-test-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn clipboard_tool_must_succeed() {
+        assert!(copy_with("sh", &["-c", "cat >/dev/null"], "hi"));
+        assert!(!copy_with("sh", &["-c", "cat >/dev/null; exit 1"], "hi"));
+        assert!(!copy_with("v2p-no-such-tool", &[], "hi"));
     }
 
     #[test]

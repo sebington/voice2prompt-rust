@@ -9,43 +9,94 @@ use evdev::{
     AttributeSet, InputEvent, KeyCode, KeyEvent, SynchronizationCode,
     SynchronizationEvent,
 };
+use nix::fcntl::{fcntl, FcntlArg, OFlag};
+use std::collections::HashSet;
+use std::io::ErrorKind;
 use std::net::UdpSocket;
 use std::os::fd::AsRawFd;
-use std::time::Duration;
+use std::os::unix::fs::DirEntryExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const UDP_CMD_PORT: u16 = 5005;
 const UDP_PASTE_PORT: u16 = 5006;
 
-pub fn find_keyboards() -> Vec<String> {
-    let mut keyboards = Vec::new();
-    let dir = match std::fs::read_dir("/dev/input") {
-        Ok(d) => d,
-        Err(_) => return keyboards,
+const UINPUT_NAME: &str = "v2p-ctrl-v";
+const RESCAN_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Device nodes under /dev/input, with their inode: a replugged device may get
+/// the same path back, but always a new inode.
+fn event_nodes() -> Vec<(PathBuf, u64)> {
+    let Ok(dir) = std::fs::read_dir("/dev/input") else {
+        return Vec::new();
     };
-    for entry in dir.flatten() {
-        let name = entry.file_name();
-        let s = name.to_string_lossy();
-        if !s.starts_with("event") {
-            continue;
-        }
-        let path = entry.path();
-        let dev = match RawDevice::open(&path) {
-            Ok(d) => d,
-            _ => continue,
-        };
-        let has_keys = dev
-            .supported_keys()
-            .map(|keys| {
-                keys.contains(KeyCode::KEY_A)
-                    || keys.contains(KeyCode::KEY_ENTER)
-                    || keys.contains(KeyCode::KEY_SPACE)
-            })
-            .unwrap_or(false);
-        if has_keys {
-            keyboards.push(path.to_string_lossy().to_string());
+    dir.flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("event"))
+        .map(|e| (e.path(), e.ino()))
+        .collect()
+}
+
+fn is_keyboard(dev: &RawDevice) -> bool {
+    dev.name() != Some(UINPUT_NAME)
+        && dev.supported_keys().is_some_and(|keys| {
+            keys.contains(KeyCode::KEY_A)
+                || keys.contains(KeyCode::KEY_ENTER)
+                || keys.contains(KeyCode::KEY_SPACE)
+        })
+}
+
+pub fn find_keyboards() -> Vec<String> {
+    event_nodes()
+        .into_iter()
+        .filter(|(path, _)| RawDevice::open(path).is_ok_and(|d| is_keyboard(&d)))
+        .map(|(path, _)| path.to_string_lossy().to_string())
+        .collect()
+}
+
+fn set_nonblocking(dev: &RawDevice) -> nix::Result<()> {
+    let fd = dev.as_raw_fd();
+    let flags = OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL)?);
+    fcntl(fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+    Ok(())
+}
+
+/// The open keyboards, kept up to date as devices come and go.
+#[derive(Default)]
+struct Keyboards {
+    open: Vec<(PathBuf, RawDevice)>,
+    /// Nodes already examined, so each device is only probed once.
+    seen: HashSet<(PathBuf, u64)>,
+}
+
+impl Keyboards {
+    fn rescan(&mut self) {
+        let nodes = event_nodes();
+        self.seen.retain(|n| nodes.contains(n));
+        for node in nodes {
+            if self.seen.contains(&node) {
+                continue;
+            }
+            // May fail until udev has set permissions on a new node: retry later.
+            let Ok(dev) = RawDevice::open(&node.0) else {
+                continue;
+            };
+            if is_keyboard(&dev) {
+                if let Err(e) = set_nonblocking(&dev) {
+                    eprintln!("Cannot use {}: {e}", node.0.display());
+                    continue;
+                }
+                eprintln!("Keyboard connected: {}", node.0.display());
+                self.open.push((node.0.clone(), dev));
+            }
+            self.seen.insert(node);
         }
     }
-    keyboards
+
+    /// Forgets a failed device; a later rescan may open it again.
+    fn remove(&mut self, path: &Path) {
+        self.open.retain(|(p, _)| p != path);
+        self.seen.retain(|(p, _)| p != path);
+    }
 }
 
 fn create_uinput_keyboard() -> Option<VirtualDevice> {
@@ -53,7 +104,7 @@ fn create_uinput_keyboard() -> Option<VirtualDevice> {
         [KeyCode::KEY_LEFTCTRL, KeyCode::KEY_V].into_iter().collect();
     let builder = VirtualDevice::builder().ok()?;
     builder
-        .name("v2p-ctrl-v")
+        .name(UINPUT_NAME)
         .with_keys(&keys)
         .ok()?
         .build()
@@ -84,29 +135,6 @@ pub fn request_quit() {
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // Find keyboard devices
-    let kb_paths = find_keyboards();
-    eprintln!("Found {} keyboard device(s)", kb_paths.len());
-    for p in &kb_paths {
-        eprintln!("  {p}");
-    }
-
-    // Open all keyboard devices (non-blocking, raw stream)
-    let mut kb_devices: Vec<RawDevice> = Vec::new();
-    for p in &kb_paths {
-        match RawDevice::open(p) {
-            Ok(d) => {
-                let fd = d.as_raw_fd();
-                let flags = nix::fcntl::fcntl(fd, nix::fcntl::F_GETFL)?;
-                let oflags = nix::fcntl::OFlag::from_bits_retain(flags)
-                    | nix::fcntl::OFlag::O_NONBLOCK;
-                nix::fcntl::fcntl(fd, nix::fcntl::F_SETFL(oflags))?;
-                kb_devices.push(d);
-            }
-            Err(e) => eprintln!("Cannot open {p}: {e}"),
-        }
-    }
-
     // Virtual uinput keyboard for Ctrl+V injection
     let mut uinput = create_uinput_keyboard().ok_or_else(|| {
         "Cannot create uinput device - check /dev/uinput access (run ./install.sh or use sudo)"
@@ -122,43 +150,64 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     cmd_sock.set_read_timeout(Some(Duration::from_millis(50)))?;
     let out_sock = UdpSocket::bind("127.0.0.1:0")?;
 
-    let mut pressed = false;
+    let mut keyboards = Keyboards::default();
+    keyboards.rescan();
+    if keyboards.open.is_empty() {
+        eprintln!("No keyboard found - waiting for one");
+    }
+    let mut last_scan = Instant::now();
+
+    // The keyboard Right Ctrl is currently held on, if any.
+    let mut held_on: Option<PathBuf> = None;
     eprintln!("Listening for Right Ctrl …");
     let mut buf = [0u8; 64];
 
     loop {
+        if last_scan.elapsed() >= RESCAN_INTERVAL {
+            keyboards.rescan();
+            last_scan = Instant::now();
+        }
+
         // Read keyboard events from all devices
-        for dev in &mut kb_devices {
+        let mut failed: Vec<PathBuf> = Vec::new();
+        for (path, dev) in &mut keyboards.open {
             match dev.fetch_events() {
-                Ok(mut events) => {
-                    while let Some(ev) = events.next() {
+                Ok(events) => {
+                    for ev in events {
                         if ev.event_type().0 != 0x01 {
                             continue;
                         } // EV_KEY only
                         if ev.code() != 97 {
                             continue;
                         } // KEY_RIGHTCTRL
-                        let val = ev.value();
-                        if val == 2 {
-                            continue;
-                        } // skip auto-repeat
-                        if val == 1 && !pressed {
-                            pressed = true;
-                            let _ = out_sock
-                                .send_to(b"START", ("127.0.0.1", UDP_CMD_PORT));
-                        } else if val == 0 && pressed {
-                            pressed = false;
-                            let _ = out_sock
-                                .send_to(b"STOP", ("127.0.0.1", UDP_CMD_PORT));
+                        match ev.value() {
+                            1 if held_on.is_none() => {
+                                held_on = Some(path.clone());
+                                let _ = out_sock
+                                    .send_to(b"START", ("127.0.0.1", UDP_CMD_PORT));
+                            }
+                            0 if held_on.is_some() => {
+                                held_on = None;
+                                let _ = out_sock
+                                    .send_to(b"STOP", ("127.0.0.1", UDP_CMD_PORT));
+                            }
+                            _ => {} // auto-repeat
                         }
                     }
                 }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
                 Err(e) => {
-                    if e.kind() != std::io::ErrorKind::Interrupted {
-                        eprintln!("evdev error: {e}");
-                    }
+                    eprintln!("Keyboard disconnected: {} ({e})", path.display());
+                    failed.push(path.clone());
                 }
+            }
+        }
+        for path in failed {
+            keyboards.remove(&path);
+            // The release event will never come, so end the recording here.
+            if held_on.as_ref() == Some(&path) {
+                held_on = None;
+                let _ = out_sock.send_to(b"STOP", ("127.0.0.1", UDP_CMD_PORT));
             }
         }
 
@@ -172,7 +221,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         _ => {}
                     }
                 }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) => {
                     eprintln!("UDP error: {e}");
                     break;

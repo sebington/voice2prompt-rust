@@ -1,7 +1,6 @@
 # Project Context for AI Coding Agents
 
 > This file is for stable, slow-changing information: architecture, conventions, and how to work in this repo.
-> For what's happening *right now* (in-progress work, next steps), see `STATE.md` instead.
 > Read this file first, every session, before touching code.
 
 ## 1. What this project is
@@ -75,7 +74,7 @@ The two halves still communicate over UDP on localhost (ports 5005/5006):
 
 ## 4. Conventions
 
-- Few unit tests (`cargo test`: model download). Otherwise manual testing via `./start.sh` or `v2p doctor`.
+- Few unit tests (`cargo test`: model download, clipboard tools). Otherwise manual testing via `./start.sh` or `v2p doctor`.
 - Error handling: `Result<(), Box<dyn std::error::Error + Send + Sync>>` in main,
   `Result<(), String>` for helpers.
 - Clipboard: prefer `wl-copy` first (Wayland), then `arboard` (X11), then `xclip`.
@@ -107,8 +106,8 @@ cargo install cargo-deb && cargo deb
 
 System deps (build):
 ```bash
-sudo apt install build-essential pkg-config cmake \
-  libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
+sudo apt install build-essential pkg-config cmake clang libclang-dev \
+  libasound2-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
 ```
 
 ## 6. Things that are NOT obvious from the code
@@ -124,6 +123,9 @@ sudo apt install build-essential pkg-config cmake \
   supervises the listener for its whole lifetime. An unprivileged process can't
   signal its root `sudo` child, so it is stopped with a `QUIT` UDP message.
   Ctrl+C is caught via `ctrlc` → sets `shutdown` → clean teardown.
+- **Keyboard hotplug:** the listener rescans `/dev/input` every 2 s and drops a
+  device on its first read error (sending `STOP` if Right Ctrl was held on it).
+  Nodes are tracked by path + inode, so non-keyboards aren't reopened each scan.
 - **sync_stream swallows events.** The `evdev::Device` (from `sync_stream`) can
   miss key-release events in non-blocking polls. Always use `raw_stream::RawDevice`
   with manual `O_NONBLOCK` via `nix::fcntl` for this use-case.
@@ -153,4 +155,4 @@ sudo apt install build-essential pkg-config cmake \
 - Model files auto-download to `~/.local/share/voice2prompt/models/`
 
 ---
-*Update this file only when something structural or conventional actually changes — not every session. For session-to-session progress, use STATE.md.*
+*Update this file only when something structural or conventional actually changes — not every session.*

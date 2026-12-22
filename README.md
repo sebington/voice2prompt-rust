@@ -63,8 +63,8 @@ Runtime:
 Build:
 
 ```bash
-sudo apt install build-essential pkg-config cmake \
-  libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
+sudo apt install build-essential pkg-config cmake clang libclang-dev \
+  libasound2-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
 cargo build --release
 ```
 
