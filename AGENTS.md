@@ -95,6 +95,10 @@ cargo build --release
 # build a .deb package (installs same pieces via dpkg + scripts/postinst)
 cargo install cargo-deb && cargo deb
 
+# release: bump `version` in Cargo.toml, then push a matching v* tag; GitHub
+# Actions builds the .deb and publishes it. To test the build without releasing,
+# run the Release workflow manually from the Actions tab.
+
 # run (builds if needed)
 ./start.sh            # or: target/release/v2p run --language en
 
