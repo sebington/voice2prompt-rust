@@ -142,6 +142,9 @@ sudo apt install build-essential pkg-config cmake clang libclang-dev \
   the app still works. Only that thread touches GTK.
 - **whisper.cpp builds from source.** `whisper-rs` invokes cmake during `cargo build`
   to compile whisper.cpp. First build takes ~5 min. Requires cmake + C++ compiler.
+- **libclang 22 breaks the build.** `whisper-rs` 0.13 then fails with "no field …
+  on type `whisper_full_params`". If several LLVM versions are installed, set
+  `LIBCLANG_PATH=/usr/lib/llvm-21/lib` (the release workflow does).
 - **Mono 16 kHz audio.** `cpal` with ALSA on Linux supports 16 kHz mono i16
   natively. No resampling needed.
 - **Terminal output.** `Transcribed: …` → the injected paste may land in the

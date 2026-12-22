@@ -12,9 +12,13 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    env:
+      # The runner also ships LLVM 22, which bindgen would pick by default, but
+      # whisper-rs 0.13 fails to compile with it. Use apt's libclang instead.
+      LIBCLANG_PATH: /usr/lib/llvm-21/lib
     steps:
-      - uses: actions/checkout@v4.1.7
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -32,7 +36,7 @@ jobs:
 
       - name: Upload .deb as artifact
         if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: v2p-deb
           path: target/debian/v2p_*.deb
@@ -40,7 +44,7 @@ jobs:
 
       - name: Create Release
         if: github.event_name == 'push'
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v3
         with:
           files: target/debian/v2p_*.deb
           draft: false
