@@ -3,9 +3,12 @@
 
 use clap::{Parser, Subcommand};
 use cpal::traits::HostTrait;
-use std::process::Command;
+use std::path::Path;
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 mod daemon;
 mod listener;
@@ -70,68 +73,109 @@ fn run(language: String) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
     .map_err(|e| format!("ctrlc handler: {e}"))?;
 
     // Daemon runs on a worker thread; main thread supervises the listener.
-    let daemon_done = Arc::new(AtomicBool::new(false));
-    let daemon_handle = {
+    let daemon = std::thread::spawn({
         let shutdown = shutdown.clone();
-        let done = daemon_done.clone();
-        let lang = language.clone();
-        std::thread::spawn(move || {
-            let r = daemon::run(&lang, shutdown);
-            done.store(true, Ordering::SeqCst);
-            r
-        })
+        move || daemon::run(&language, shutdown)
+    });
+
+    let mut listener = match Listener::start(&exe) {
+        Ok(l) => l,
+        Err(e) => {
+            shutdown.store(true, Ordering::SeqCst);
+            let _ = daemon.join();
+            return Err(e.into());
+        }
     };
 
-    let result = if perms::ok() {
-        eprintln!("Keyboard access OK — listener runs in-process");
-        let _listener_thread = std::thread::spawn(|| {
-            if let Err(e) = listener::run() {
-                eprintln!("listener error: {e}");
+    // Without a listener the app is useless, so if it ever stops, stop the
+    // daemon too rather than sitting there ignoring the hotkey.
+    let mut listener_error = None;
+    while !shutdown.load(Ordering::SeqCst) && !daemon.is_finished() {
+        if let Some(reason) = listener.stopped() {
+            // Ctrl+C reaches a sudo child as well; let our handler run first.
+            std::thread::sleep(Duration::from_millis(100));
+            if !shutdown.swap(true, Ordering::SeqCst) {
+                eprintln!("{reason} - shutting down");
+                listener_error = Some(reason);
             }
-        });
-        daemon_handle
-            .join()
-            .map_err(|_| "daemon thread panicked")?
-    } else {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    let result = daemon.join();
+    listener.stop();
+    result.map_err(|_| "daemon thread panicked")??;
+    match listener_error {
+        Some(reason) => Err(reason.into()),
+        None => Ok(()),
+    }
+}
+
+/// The keyboard listener, either in-process or as a `sudo v2p listen` child.
+enum Listener {
+    Thread(Option<JoinHandle<Result<(), String>>>),
+    Sudo(Child),
+}
+
+impl Listener {
+    fn start(exe: &Path) -> Result<Self, String> {
+        if perms::ok() {
+            eprintln!("Keyboard access OK — listener runs in-process");
+            return Ok(Self::Thread(Some(std::thread::spawn(|| {
+                listener::run().map_err(|e| e.to_string())
+            }))));
+        }
         eprintln!(
             "No keyboard access (evdev/uinput) — starting listener with sudo.\n\
              Run ./install.sh once to grant access and drop the need for sudo."
         );
-        let mut child = Command::new("sudo")
-            .arg(&exe)
+        Command::new("sudo")
+            .arg(exe)
             .arg("listen")
             .spawn()
-            .map_err(|e| format!("failed to start 'sudo {exe:?} listen': {e}"))?;
+            .map(Self::Sudo)
+            .map_err(|e| format!("failed to start 'sudo {exe:?} listen': {e}"))
+    }
 
-        // Give the sudo listener a grace period; if it exits early
-        // (bad password, no tty, permission denied), stop the daemon too
-        // rather than running silently without a listener.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            if shutdown.load(Ordering::SeqCst)
-                || daemon_done.load(Ordering::SeqCst)
-                || std::time::Instant::now() >= deadline
-            {
-                break;
+    /// Why the listener stopped, or `None` while it is still running.
+    fn stopped(&mut self) -> Option<String> {
+        match self {
+            Self::Thread(handle) => {
+                if !handle.as_ref()?.is_finished() {
+                    return None;
+                }
+                Some(match handle.take()?.join() {
+                    Ok(Ok(())) => "listener stopped".into(),
+                    Ok(Err(e)) => format!("listener error: {e}"),
+                    Err(_) => "listener thread panicked".into(),
+                })
             }
-            if let Some(status) = child.try_wait()? {
-                eprintln!(
-                    "listener exited early ({status}) - daemon stopped. Run ./install.sh once, or start it manually."
-                );
-                shutdown.store(true, Ordering::SeqCst);
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            Self::Sudo(child) => match child.try_wait() {
+                Ok(None) => None,
+                Ok(Some(status)) => Some(format!("listener exited ({status})")),
+                Err(e) => Some(format!("cannot monitor listener: {e}")),
+            },
         }
+    }
 
-        let result: Result<(), Box<dyn std::error::Error + Send + Sync>> =
-            daemon_handle.join().map_err(|_| "daemon thread panicked")?;
+    /// Stops a sudo child. We may not signal a root process, so ask it over
+    /// UDP, and never wait indefinitely. An in-process thread ends with us.
+    fn stop(&mut self) {
+        let Self::Sudo(child) = self else { return };
+        for _ in 0..20 {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            listener::request_quit();
+            std::thread::sleep(Duration::from_millis(100));
+        }
         let _ = child.kill();
-        let _ = child.wait();
-        result
-    };
-
-    result
+        eprintln!(
+            "listener did not stop; it may still be running (pid {})",
+            child.id()
+        );
+    }
 }
 
 fn doctor() {

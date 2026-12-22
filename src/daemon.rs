@@ -3,10 +3,13 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::io::{Read, Write};
 use std::net::UdpSocket;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use whisper_rs::{
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperError,
+};
 
 const UDP_CMD_PORT: u16 = 5005;
 const UDP_PASTE_PORT: u16 = 5006;
@@ -48,35 +51,53 @@ fn model_dir() -> PathBuf {
     PathBuf::from(home).join(".local/share/voice2prompt/models")
 }
 
-fn download_model(model_file: &str, dest: &std::path::Path) -> Result<(), String> {
-    let url = format!("{MODEL_BASE_URL}/{model_file}");
+fn download_model(model_file: &str, dest: &Path) -> Result<(), String> {
     eprint!("Downloading {model_file}: ");
+    download_file(&format!("{MODEL_BASE_URL}/{model_file}"), dest)
+}
 
-    let resp = ureq::get(&url).call().map_err(|e| format!("HTTP: {e}"))?;
-    let total: u64 = resp
-        .header("Content-Length")
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
+/// Downloads to `<dest>.part` and renames only once complete, so an
+/// interrupted download is never mistaken for a usable file.
+fn download_file(url: &str, dest: &Path) -> Result<(), String> {
+    let mut part = dest.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+
+    let result = fetch_to(url, &part)
+        .and_then(|()| std::fs::rename(&part, dest).map_err(|e| format!("rename: {e}")));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result
+}
+
+fn fetch_to(url: &str, path: &Path) -> Result<(), String> {
+    let resp = ureq::get(url).call().map_err(|e| format!("HTTP: {e}"))?;
+    let total: Option<u64> = resp.header("Content-Length").and_then(|v| v.parse().ok());
     let mut reader = resp.into_reader();
-    let mut file = std::fs::File::create(dest).map_err(|e| format!("create: {e}"))?;
+    let mut file = std::fs::File::create(path).map_err(|e| format!("create: {e}"))?;
 
-    if total > 0 {
-        let mut done: u64 = 0;
-        let mut buf = [0u8; 8192];
-        loop {
-            let n = reader.read(&mut buf).map_err(|e| format!("read: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            file.write_all(&buf[..n]).map_err(|e| format!("write: {e}"))?;
-            done += n as u64;
+    let mut done: u64 = 0;
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| format!("read: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n]).map_err(|e| format!("write: {e}"))?;
+        done += n as u64;
+        if let Some(total) = total.filter(|t| *t > 0) {
             eprint!("\r  {}%", done * 100 / total);
         }
-        eprintln!();
-    } else {
-        std::io::copy(&mut reader, &mut file).map_err(|e| format!("copy: {e}"))?;
     }
-    Ok(())
+    eprintln!();
+
+    if let Some(total) = total {
+        if done != total {
+            return Err(format!("incomplete download: {done} of {total} bytes"));
+        }
+    }
+    file.sync_all().map_err(|e| format!("sync: {e}"))
 }
 
 // ── Tray icon ──────────────────────────────────────────────────────────────
@@ -190,6 +211,39 @@ fn open_audio_stream(
     Ok(stream)
 }
 
+// ── Transcription ──────────────────────────────────────────────────────────
+
+/// Returns `Ok(None)` when no speech was detected.
+fn transcribe(
+    ctx: &WhisperContext,
+    lang: &str,
+    samples: &[i16],
+) -> Result<Option<String>, WhisperError> {
+    let f32s: Vec<f32> = samples.iter().map(|&s| s as f32 / 32768.0).collect();
+
+    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+    params.set_language(Some(lang));
+    params.set_n_threads(4);
+    params.set_print_progress(false);
+    params.set_print_realtime(false);
+    params.set_print_timestamps(false);
+    params.set_no_context(true);
+    params.set_suppress_blank(true);
+
+    let mut state = ctx.create_state()?;
+    state.full(params, &f32s)?;
+
+    let n = state.full_n_segments()?;
+    let parts: Vec<String> = (0..n)
+        .filter_map(|i| {
+            let s = state.full_get_segment_text(i).ok()?;
+            let t = s.trim().to_string();
+            if t.is_empty() { None } else { Some(t) }
+        })
+        .collect();
+    Ok(if parts.is_empty() { None } else { Some(parts.join(" ")) })
+}
+
 // ── Clipboard ──────────────────────────────────────────────────────────────
 
 fn copy_clip(text: &str) -> bool {
@@ -252,7 +306,6 @@ pub fn run(
 
     eprintln!("Loading model ...");
     let whisper_ctx = {
-        use whisper_rs::{WhisperContext, WhisperContextParameters};
         let ctx = WhisperContext::new_with_params(
             model_path.to_str().unwrap(),
             WhisperContextParameters::default(),
@@ -316,35 +369,15 @@ pub fn run(
 
                         eprint!("\rTranscribing ...                     ");
 
-                        let f32s: Vec<f32> = samples
-                            .iter()
-                            .map(|&s| s as f32 / 32768.0)
-                            .collect();
-
-                        let text = {
-                            use whisper_rs::{FullParams, SamplingStrategy};
-                            let mut params =
-                                FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-                            params.set_language(Some(cfg.whisper_lang));
-                            params.set_n_threads(4);
-                            params.set_print_progress(false);
-                            params.set_print_realtime(false);
-                            params.set_print_timestamps(false);
-                            params.set_no_context(true);
-                            params.set_suppress_blank(true);
-
-                            let mut state = whisper_ctx.create_state()?;
-                            state.full(params, &f32s)?;
-
-                            let n = state.full_n_segments()?;
-                            let parts: Vec<String> = (0..n)
-                                .filter_map(|i| {
-                                    let s = state.full_get_segment_text(i).ok()?;
-                                    let t = s.trim().to_string();
-                                    if t.is_empty() { None } else { Some(t) }
-                                })
-                                .collect();
-                            if parts.is_empty() { None } else { Some(parts.join(" ")) }
+                        // A failed transcription must not take the daemon down.
+                        let text = match transcribe(&whisper_ctx, cfg.whisper_lang, &samples) {
+                            Ok(text) => text,
+                            Err(e) => {
+                                eprintln!("\rTranscription failed: {e}");
+                                let _ = tray_tx.send((COL_READY, "Voice2Prompt - ready"));
+                                eprintln!("Ready - hold Right Ctrl to record");
+                                continue;
+                            }
                         };
 
                         if let Some(ref t) = text {
@@ -375,4 +408,47 @@ pub fn run(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Serves one canned HTTP response and returns its URL.
+    fn serve(response: &'static str) -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/m.bin", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let _ = c.read(&mut [0u8; 1024]);
+            c.write_all(response.as_bytes()).unwrap();
+        });
+        url
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("v2p-test-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn complete_download_is_kept() {
+        let dir = temp_dir("complete");
+        let dest = dir.join("m.bin");
+        let url = serve("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+        download_file(&url, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn interrupted_download_leaves_nothing() {
+        let dir = temp_dir("interrupted");
+        let url = serve("HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\nhello");
+        assert!(download_file(&url, &dir.join("m.bin")).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

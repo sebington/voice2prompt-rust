@@ -1,5 +1,5 @@
 // v2p listener — reads /dev/input/event* keyboards, monitors Right Ctrl,
-// sends START/STOP to the daemon, and simulates Ctrl+V on PASTE.
+// sends START/STOP to the daemon, simulates Ctrl+V on PASTE, exits on QUIT.
 // Needs read access to event devices and write access to /dev/uinput
 // (input group via udev rule, or root).
 
@@ -73,6 +73,14 @@ fn send_ctrl_v(uinput: &mut VirtualDevice) {
         sync(),
     ];
     let _ = uinput.emit(&events);
+}
+
+/// Asks a running listener to exit. Needed because an unprivileged `v2p run`
+/// is not allowed to signal its `sudo v2p listen` child.
+pub fn request_quit() {
+    if let Ok(sock) = UdpSocket::bind("127.0.0.1:0") {
+        let _ = sock.send_to(b"QUIT", ("127.0.0.1", UDP_PASTE_PORT));
+    }
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -158,8 +166,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         loop {
             match cmd_sock.recv_from(&mut buf) {
                 Ok((len, _)) => {
-                    if String::from_utf8_lossy(&buf[..len]).trim() == "PASTE" {
-                        send_ctrl_v(&mut uinput);
+                    match String::from_utf8_lossy(&buf[..len]).trim() {
+                        "PASTE" => send_ctrl_v(&mut uinput),
+                        "QUIT" => return Ok(()),
+                        _ => {}
                     }
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,

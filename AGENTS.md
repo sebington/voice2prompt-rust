@@ -46,7 +46,8 @@ Privilege handling in `v2p run`:
 - If the user has device access (see §6), the listener runs **in-process as a
   thread** — single process, no root.
 - Otherwise `v2p run` re-execs `sudo v2p listen` as a child process and monitors
-  it: if the listener dies within a 10s grace period, the daemon shuts down too
+  it.
+- In both modes, if the listener stops at any point, the daemon shuts down too
   (no silently dead app).
 
 The two halves still communicate over UDP on localhost (ports 5005/5006):
@@ -62,7 +63,7 @@ The two halves still communicate over UDP on localhost (ports 5005/5006):
 │  Clip:  wl-copy → arboard →     │ uinput: injects Ctrl+V     │
 │         xclip                    │ ← PASTE ← daemon           │
 └─────────────────────────────────────────────────────────────┘
-        UDP 5005 (START/STOP) and 5006 (PASTE) on 127.0.0.1
+        UDP 5005 (START/STOP) and 5006 (PASTE/QUIT) on 127.0.0.1
 ```
 
 **Key entry points:**
@@ -74,7 +75,7 @@ The two halves still communicate over UDP on localhost (ports 5005/5006):
 
 ## 4. Conventions
 
-- No tests yet. Manual testing via `./start.sh` or `v2p doctor`.
+- Few unit tests (`cargo test`: model download). Otherwise manual testing via `./start.sh` or `v2p doctor`.
 - Error handling: `Result<(), Box<dyn std::error::Error + Send + Sync>>` in main,
   `Result<(), String>` for helpers.
 - Clipboard: prefer `wl-copy` first (Wayland), then `arboard` (X11), then `xclip`.
@@ -120,7 +121,8 @@ sudo apt install build-essential pkg-config cmake \
   The `.deb` (`cargo deb`) does the same via `scripts/postinst`.
   `v2p run` falls back to `sudo v2p listen` when access is missing.
 - **`v2p run` supervision:** the daemon runs on a worker thread; the main thread
-  supervises the listener child (grace-period startup check, kill on exit).
+  supervises the listener for its whole lifetime. An unprivileged process can't
+  signal its root `sudo` child, so it is stopped with a `QUIT` UDP message.
   Ctrl+C is caught via `ctrlc` → sets `shutdown` → clean teardown.
 - **sync_stream swallows events.** The `evdev::Device` (from `sync_stream`) can
   miss key-release events in non-blocking polls. Always use `raw_stream::RawDevice`
